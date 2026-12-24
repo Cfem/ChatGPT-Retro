@@ -28,34 +28,19 @@
                                                                             target:self
                                                                             action:@selector(closeAction)];
 
-    // Prepare auth parameters, code verifier, and start local loopback listener
-    _authURLString = [[OpenAIClient sharedClient] prepareOAuthAuthorizationURL];
-
+    __weak typeof(self) weakSelf = self;
+    _authURLString = [[OpenAIClient sharedClient] prepareLoginForClient:self.clientID consent:self.requestConsent
+        callback:^(BOOL success, NSError *error) {
+            [weakSelf finish:success error:error];
+        }];
     [self setupUI];
-
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(authStateDidChange:)
-                                                 name:kChatGPTAuthStateDidChangeNotification
-                                               object:nil];
-}
-
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-}
-
-- (void)authStateDidChange:(NSNotification *)note {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
-            [self.spinner stopAnimating];
-            if ([self.delegate respondsToSelector:@selector(chatGPTLoginDidComplete)]) {
-                [self.delegate chatGPTLoginDidComplete];
-            }
-            [self dismissViewControllerAnimated:YES completion:nil];
-        }
+    if (!_authURLString) dispatch_async(dispatch_get_main_queue(), ^{
+        [self finish:NO error:nil];
     });
 }
 
 - (void)closeAction {
+    [[OpenAIClient sharedClient] cancelLogin];
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
@@ -79,7 +64,7 @@
     [_scrollView addSubview:descLabel];
 
     // 2. QR Kod Görseli
-    CGFloat qrSize = 200.0;
+    CGFloat qrSize = MIN(280.0, contentW);
     _qrImageView = [[UIImageView alloc] initWithFrame:CGRectMake((w - qrSize)/2, CGRectGetMaxY(descLabel.frame) + 10, qrSize, qrSize)];
     _qrImageView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
     _qrImageView.backgroundColor = [UIColor whiteColor];
@@ -87,6 +72,7 @@
     _qrImageView.layer.borderWidth = 1.0;
     _qrImageView.layer.cornerRadius = 8.0;
     _qrImageView.layer.masksToBounds = YES;
+    _qrImageView.contentMode = UIViewContentModeCenter;
     _qrImageView.image = [self generateQRCodeImageFromString:_authURLString size:qrSize];
     [_scrollView addSubview:_qrImageView];
 
@@ -101,7 +87,7 @@
     [_scrollView addSubview:copyBtn];
 
     // 4. İkinci Adım Açıklaması
-    UILabel *step2Label = [[UILabel alloc] initWithFrame:CGRectMake(pad, CGRectGetMaxY(copyBtn.frame) + 14, contentW, 60)];
+    UILabel *step2Label = [[UILabel alloc] initWithFrame:CGRectMake(pad, CGRectGetMaxY(copyBtn.frame) + 14, contentW, 78)];
     step2Label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     step2Label.numberOfLines = 0;
     step2Label.text = LocalizedString(@"qr_step2_desc");
@@ -121,6 +107,7 @@
     _urlField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 40)];
     _urlField.leftViewMode = UITextFieldViewModeAlways;
     _urlField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    _urlField.secureTextEntry = YES;
     _urlField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     _urlField.autocorrectionType = UITextAutocorrectionTypeNo;
     _urlField.delegate = self;
@@ -180,7 +167,7 @@
 
 - (void)pasteAndSubmitAction {
     NSString *clipboardText = [UIPasteboard generalPasteboard].string;
-    if (clipboardText.length > 0) {
+    if (!self.urlField.text.length && clipboardText.length > 0) {
         self.urlField.text = clipboardText;
     }
 
@@ -202,25 +189,23 @@
     self.pasteAndSubmitButton.enabled = NO;
 
     [[OpenAIClient sharedClient] handleIncomingCallbackURLString:callbackText completion:^(BOOL success, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.spinner stopAnimating];
-            self.pasteAndSubmitButton.enabled = YES;
-
-            if (success) {
-                if ([self.delegate respondsToSelector:@selector(chatGPTLoginDidComplete)]) {
-                    [self.delegate chatGPTLoginDidComplete];
-                }
-                [self dismissViewControllerAnimated:YES completion:nil];
-            } else {
-                NSString *msg = error.localizedDescription ?: @"Giriş doğrulanamadı. Lütfen linki kontrol edip tekrar deneyin.";
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Bağlantı Hatası"
-                                                                               message:msg
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"Tamam" style:UIAlertActionStyleDefault handler:nil]];
-                [self presentViewController:alert animated:YES completion:nil];
-            }
-        });
+        [self finish:success error:error];
     }];
+}
+
+- (void)finish:(BOOL)success error:(NSError *)error {
+    [self.spinner stopAnimating];
+    self.pasteAndSubmitButton.enabled = YES;
+    self.urlField.text = @"";
+    if (success) {
+        [self.delegate chatGPTLoginDidComplete];
+        [self dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LocalizedString(@"auth_prompt_login")
+        message:error.localizedDescription ?: LocalizedString(@"invalid_callback") preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -241,7 +226,7 @@
     if (!ciImage) return nil;
 
     CGRect extent = CGRectIntegral(ciImage.extent);
-    CGFloat scale = MIN(size / CGRectGetWidth(extent), size / CGRectGetHeight(extent));
+    CGFloat scale = MAX(1, floor((size - 16) / CGRectGetWidth(extent)));
 
     size_t width = CGRectGetWidth(extent) * scale;
     size_t height = CGRectGetHeight(extent) * scale;

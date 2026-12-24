@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "OpenAIClient.h"
+#import "RetroAuth.h"
 #import "ChatMessage.h"
 #import "LocalizationManager.h"
 #include <curl/curl.h>
@@ -64,18 +65,40 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 @property (nonatomic, assign, readwrite) BOOL isPlanSharingEnabled;
 @property (nonatomic, assign) NSTimeInterval tokenExpiresAt;
 
+@property (nonatomic, copy) NSString *pendingClient;
+@property (nonatomic, strong) NSDate *pendingExpiry;
+@property (nonatomic, strong) NSMutableArray *refreshWaiters;
+
 // Active OAuth Transaction State
 @property (nonatomic, copy) NSString *pendingCodeVerifier;
 @property (nonatomic, copy) NSString *pendingState;
 @property (nonatomic, copy) NSString *pendingNonce;
 @property (nonatomic, copy) NSString *pendingRedirectUri;
-@property (nonatomic, copy) NSString *lastAuthURL;
+@property (atomic, copy) NSString *lastAuthURL;
 @property (nonatomic, copy) OpenAISignInHandler pendingSignInCompletion;
 
 // Background Task & Loopback Socket
-@property (nonatomic, assign) int listenSocketFD;
+@property (atomic, assign) int listenSocketFD;
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
 @end
+
+static NSError *authError(NSString *message) {
+    return [NSError errorWithDomain:@"SIWC" code:400 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
+static NSString *messageFor(NSDictionary *json, NSString *fallback) {
+    id error = [json isKindOfClass:NSDictionary.class] ? json[@"error"] : nil;
+    id code = [error isKindOfClass:NSDictionary.class] ? error[@"code"] : error;
+    if (!code && [json isKindOfClass:NSDictionary.class]) code = json[@"code"];
+    if ([code isKindOfClass:NSString.class] && [code containsString:@"usage_limit"]) return LocalizedString(@"limit_error");
+    if ([code isEqual:@"subscription_sharing_user_not_eligible"]) return LocalizedString(@"plan_ineligible");
+    if ([code isEqual:@"subscription_sharing_user_unavailable"] || [code isEqual:@"subscription_sharing_usage_unavailable"]) return LocalizedString(@"plan_unavailable");
+    if ([code isEqual:@"chatpass_v2_scope_not_authorized"] || [code isEqual:@"chatpass_v2_invalid_authorization_context"])
+        return LocalizedString(@"plan_missing");
+    if ([code isEqual:@"subscription_sharing_invalid_user"] || ([code isKindOfClass:NSString.class] && [code containsString:@"workspace"])) return LocalizedString(@"workspace_error");
+    id detail = [error isKindOfClass:NSDictionary.class] ? error[@"message"] : (error ? json[@"error_description"] : nil);
+    return [detail isKindOfClass:NSString.class] ? detail : fallback;
+}
 
 @implementation OpenAIClient
 
@@ -101,7 +124,7 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         _bgTask = UIBackgroundTaskInvalid;
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        _apiKey = [defaults stringForKey:kOpenAIApiKeyDefaultsKey] ?: @"";
+
         _selectedModel = [defaults stringForKey:kOpenAIModelDefaultsKey] ?: kDefaultModel;
         _customSystemInstruction = [defaults stringForKey:kOpenAICustomInstructionKey] ?: @"";
 
@@ -153,13 +176,15 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
             [defaults synchronize];
         }
 
-        _issuedClientId = [defaults stringForKey:kSIWCIssuedClientIdKey] ?: @"";
-        _oauthAccessToken = [defaults stringForKey:kSIWCAccessTokenKey] ?: @"";
-        _oauthRefreshToken = [defaults stringForKey:kSIWCRefreshTokenKey] ?: @"";
-        _userEmail = [defaults stringForKey:kSIWCUserEmailKey] ?: @"";
-        _userName = [defaults stringForKey:kSIWCUserNameKey] ?: @"";
-        _isPlanSharingEnabled = [defaults boolForKey:kSIWCPlanSharingKey];
-        _tokenExpiresAt = [defaults doubleForKey:kSIWCExpiresAtKey];
+        _apiKey = RetroRead(_hostId)[@"key"] ?: [defaults stringForKey:kOpenAIApiKeyDefaultsKey] ?: [defaults stringForKey:@"openai_api_key"] ?: @"";
+        if (_apiKey.length) [self saveApiKey:_apiKey];
+
+        // Legacy tokens came from a connection without TLS or identity verification.
+        for (NSString *key in @[kSIWCIssuedClientIdKey, kSIWCAccessTokenKey, kSIWCRefreshTokenKey,
+                               kSIWCUserNameKey, kSIWCUserEmailKey, kSIWCPlanSharingKey, kSIWCExpiresAtKey])
+            [defaults removeObjectForKey:key];
+        NSDictionary *session = RetroRead([_hostId stringByAppendingString:@".session"]);
+        if (session[@"client"] && [session[@"client"] isEqual:[defaults stringForKey:@"SIWCActiveClient"]] && [self registrations][session[@"client"]]) [self applySession:session];
     }
     return self;
 }
@@ -283,9 +308,16 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 
 - (void)saveApiKey:(NSString *)apiKey {
     _apiKey = [apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-    [[NSUserDefaults standardUserDefaults] setObject:_apiKey forKey:kOpenAIApiKeyDefaultsKey];
-    [[NSUserDefaults standardUserDefaults] setObject:_apiKey forKey:@"openai_api_key"];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    BOOL saved = RetroWrite(self.hostId, _apiKey.length ? @{@"key":_apiKey} : nil);
+    if (saved || !_apiKey.length) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:kOpenAIApiKeyDefaultsKey];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"openai_api_key"];
+    }
+    if (!saved) dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertView *alert = [[UIAlertView alloc] initWithTitle:LocalizedString(@"apikey_label")
+            message:LocalizedString(@"storage_error") delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil];
+        [alert show];
+    });
 }
 
 - (void)saveSelectedModel:(NSString *)model {
@@ -429,7 +461,7 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 
 - (NSString *)generateRandomBase64UrlToken {
     uint8_t bytes[32];
-    SecRandomCopyBytes(kSecRandomDefault, 32, bytes);
+    arc4random_buf(bytes, sizeof(bytes));
     NSData *data = [NSData dataWithBytes:bytes length:32];
     return [self base64UrlEncodeData:data];
 }
@@ -452,20 +484,16 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
     return (__bridge_transfer NSString *)encoded;
 }
 
-- (NSDictionary *)decodeJWTClaims:(NSString *)jwt {
-    if (!jwt) return nil;
-    NSArray *parts = [jwt componentsSeparatedByString:@"."];
-    if (parts.count < 2) return nil;
-    NSString *payloadB64 = parts[1];
-    payloadB64 = [payloadB64 stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
-    payloadB64 = [payloadB64 stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
-    while (payloadB64.length % 4 != 0) {
-        payloadB64 = [payloadB64 stringByAppendingString:@"="];
-    }
-    NSData *decoded = [[NSData alloc] initWithBase64EncodedString:payloadB64 options:0];
-    if (!decoded) return nil;
-    NSDictionary *claims = [NSJSONSerialization JSONObjectWithData:decoded options:0 error:nil];
-    return [claims isKindOfClass:[NSDictionary class]] ? claims : nil;
+- (NSDictionary *)registrations {
+    return [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"SIWCRegistrations"] ?: @{};
+}
+
+- (void)cancelLogin {
+    [self stopLoopbackListener];
+    self.pendingState = self.pendingNonce = self.pendingCodeVerifier = nil;
+    self.pendingClient = self.pendingRedirectUri = self.lastAuthURL = nil;
+    self.pendingExpiry = nil;
+    self.pendingSignInCompletion = nil;
 }
 
 #pragma mark - Sign in with ChatGPT (Direct Safari + 127.0.0.1 Loopback Server)
@@ -476,6 +504,7 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 
 - (void)stopLoopbackListener {
     if (self.listenSocketFD >= 0) {
+        shutdown(self.listenSocketFD, SHUT_RDWR);
         close(self.listenSocketFD);
         self.listenSocketFD = -1;
     }
@@ -485,8 +514,11 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
     }
 }
 
-- (NSString *)prepareOAuthAuthorizationURL {
-    [self stopLoopbackListener];
+- (NSString *)prepareLoginForClient:(NSString *)client consent:(BOOL)consent callback:(OpenAISignInHandler)callback {
+    [self cancelLogin];
+    self.pendingSignInCompletion = callback;
+    self.pendingClient = client.length && [self registrations][client] ? client : nil;
+    self.pendingExpiry = [NSDate dateWithTimeIntervalSinceNow:600];
 
     // Generate fresh state, nonce, and PKCE values
     self.pendingState = [self generateRandomBase64UrlToken];
@@ -500,7 +532,6 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         [self stopLoopbackListener];
     }];
 
-    // Bind server on port 8787 (INADDR_ANY 0.0.0.0 so both 127.0.0.1 and Wi-Fi LAN IP can access)
     int serverFD = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -508,25 +539,29 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(kSIWCRedirectPort);
 
     NSInteger boundPort = kSIWCRedirectPort;
     if (bind(serverFD, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         // Fallback to any free ephemeral port if 8787 is busy
         addr.sin_port = 0;
-        bind(serverFD, (struct sockaddr *)&addr, sizeof(addr));
+        if (bind(serverFD, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(serverFD); serverFD = -1; }
         socklen_t len = sizeof(addr);
         getsockname(serverFD, (struct sockaddr *)&addr, &len);
         boundPort = ntohs(addr.sin_port);
     }
 
-    listen(serverFD, 5);
+    if (listen(serverFD, 5) < 0) {
+        if (serverFD >= 0) close(serverFD);
+        [self cancelLogin];
+        return nil;
+    }
     self.listenSocketFD = serverFD;
     self.pendingRedirectUri = [NSString stringWithFormat:@"http://127.0.0.1:%ld/auth/callback", (long)boundPort];
 
-    BOOL hasIssuedClient = (self.issuedClientId.length > 0 && ![self.issuedClientId isEqualToString:@"dynamic_agent_client"]);
-    NSString *clientIdParam = hasIssuedClient ? self.issuedClientId : @"dynamic_agent_client";
+    BOOL hasIssuedClient = self.pendingClient.length > 0;
+    NSString *clientIdParam = self.pendingClient ?: @"dynamic_agent_client";
 
     NSMutableString *authUrl = [NSMutableString stringWithFormat:@"%@?client_id=%@&response_type=code&redirect_uri=%@&scope=%@&resource=%@&state=%@&nonce=%@&code_challenge_method=S256&code_challenge=%@&ext_agent_host_id=%@",
                                 kSIWCAuthorizeEndpoint,
@@ -542,145 +577,72 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
     if (!hasIssuedClient) {
         [authUrl appendFormat:@"&agent_name_hint=%@", [self urlEncode:@"ChatGPT Retro"]];
     }
-    if (self.userEmail.length > 0) {
-        [authUrl appendFormat:@"&login_hint=%@", [self urlEncode:self.userEmail]];
-    }
+    if (hasIssuedClient && consent) [authUrl appendString:@"&prompt=consent"];
 
     self.lastAuthURL = authUrl;
+    NSString *attempt = self.pendingNonce;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if ([attempt isEqual:self.pendingNonce] && self.pendingState) [self cancelLogin];
+    });
 
     // Accept callback on background thread
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        while (self.listenSocketFD == serverFD && serverFD >= 0) {
+        while ([self.lastAuthURL isEqual:authUrl] && self.listenSocketFD == serverFD) {
             struct sockaddr_in clientAddr;
             socklen_t clientLen = sizeof(clientAddr);
             int clientFD = accept(serverFD, (struct sockaddr *)&clientAddr, &clientLen);
             if (clientFD < 0) break;
 
-            char buffer[4096];
-            ssize_t bytesRead = recv(clientFD, buffer, sizeof(buffer) - 1, 0);
-            if (bytesRead > 0) {
-                buffer[bytesRead] = '\0';
-                NSString *requestStr = [NSString stringWithUTF8String:buffer];
-                NSArray *lines = [requestStr componentsSeparatedByString:@"\r\n"];
-                NSString *firstLine = lines.firstObject ?: @"";
-                // Example: GET /auth/callback?code=...&client_id=...&state=... HTTP/1.1
-                NSArray *parts = [firstLine componentsSeparatedByString:@" "];
-                if (parts.count >= 2) {
-                    NSString *pathAndQuery = parts[1];
-                    if ([pathAndQuery hasPrefix:@"/auth/callback"]) {
-                        // Send HTML page that automatically redirects back to chatgptretro://
-                        NSString *deepLink = [NSString stringWithFormat:@"chatgptretro://auth%@", [pathAndQuery substringFromIndex:14]];
-                        NSString *html = [NSString stringWithFormat:
-                            @"HTTP/1.1 200 OK\r\n"
-                            @"Content-Type: text/html; charset=utf-8\r\n"
-                            @"Cache-Control: no-store\r\n"
-                            @"Connection: close\r\n\r\n"
-                            @"<!doctype html><html lang='tr'><head><meta charset='utf-8'>"
-                            @"<meta name='viewport' content='width=device-width, initial-scale=1'>"
-                            @"<title>ChatGPT Retro'ya Dönülüyor</title>"
-                            @"<style>body{font:17px -apple-system,HelveticaNeue,sans-serif;max-width:28rem;margin:15vh auto;padding:24px;text-align:center;color:#202123;background:#f7f7f8}"
-                            @"h1{font-size:22px;color:#10a37f}a.btn{display:inline-block;margin-top:18px;padding:12px 24px;background:#10a37f;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold}</style></head>"
-                            @"<body><h1>Giriş Başarılı!</h1><p>ChatGPT bağlantınız doğrulanıyor. Uygulamaya otomatik yönlendiriliyorsunuz...</p>"
-                            @"<a class='btn' href='%@'>ChatGPT Retro'ya Dön</a>"
-                            @"<script>setTimeout(function(){ window.location.href = '%@'; }, 200);</script></body></html>",
-                            deepLink, deepLink];
-
-                        const char *respBytes = [html UTF8String];
-                        send(clientFD, respBytes, strlen(respBytes), 0);
-                        close(clientFD);
-
-                        NSString *fullCallbackUrl = [NSString stringWithFormat:@"http://127.0.0.1:%ld%@", (long)boundPort, pathAndQuery];
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self handleIncomingCallbackURLString:fullCallbackUrl completion:self.pendingSignInCompletion];
-                            self.pendingSignInCompletion = nil;
-                        });
-                        break;
-                    }
-                }
+            struct timeval timeout = {5, 0};
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            int noSignal = 1;
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, sizeof(noSignal));
+            char buffer[16384];
+            size_t used = 0;
+            while (used < sizeof(buffer)-1) {
+                ssize_t n = recv(clientFD, buffer+used, sizeof(buffer)-1-used, 0);
+                if (n <= 0) break;
+                used += n;
+                buffer[used] = 0;
+                if (strstr(buffer, "\r\n")) break;
             }
+            NSString *request = [[NSString alloc] initWithBytes:buffer length:used encoding:NSUTF8StringEncoding];
+            NSArray *fields = [request componentsSeparatedByString:@" "];
+            BOOL match = fields.count >= 3 && [fields[0] isEqual:@"GET"] && [fields[1] hasPrefix:@"/auth/callback?"];
+            const char *reply = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<a href='chatgptretro://return'>ChatGPT Retro</a>";
+            send(clientFD, reply, strlen(reply), 0);
             close(clientFD);
+            if (match) dispatch_async(dispatch_get_main_queue(), ^{
+                if (![self.lastAuthURL isEqual:authUrl]) return;
+                NSString *url = [NSString stringWithFormat:@"http://127.0.0.1:%ld%@", (long)boundPort, fields[1]];
+                [self handleIncomingCallbackURLString:url completion:self.pendingSignInCompletion];
+            });
         }
-        [self stopLoopbackListener];
     });
-
     return authUrl;
 }
 
-- (void)startSignInWithChatGPTInSafariWithCompletion:(OpenAISignInHandler)completion {
-    self.pendingSignInCompletion = completion;
-    NSString *authUrl = [self prepareOAuthAuthorizationURL];
-
-    // Open Safari directly with the authorization URL
-    NSURL *safariURL = [NSURL URLWithString:authUrl];
-    if (safariURL) {
-        [[UIApplication sharedApplication] openURL:safariURL];
-    }
-}
-
-- (NSDictionary *)parseQueryParametersFromString:(NSString *)raw {
-    NSMutableDictionary *params = [NSMutableDictionary dictionary];
-    NSString *query = raw;
-    NSRange qMark = [raw rangeOfString:@"?"];
-    if (qMark.location != NSNotFound) {
-        query = [raw substringFromIndex:qMark.location + 1];
-    }
-    NSArray *pairs = [query componentsSeparatedByString:@"&"];
-    for (NSString *pair in pairs) {
-        NSArray *kv = [pair componentsSeparatedByString:@"="];
-        if (kv.count == 2) {
-            NSString *k = [kv[0] stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
-            NSString *v = [kv[1] stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
-            if (k && v) params[k] = v;
-        }
-    }
-    return params;
-}
-
 - (void)handleIncomingCallbackURLString:(NSString *)rawInput completion:(OpenAISignInHandler)completion {
+    NSString *raw = [rawInput stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSDictionary *params = RetroCallback(raw, self.pendingRedirectUri, self.pendingState, self.pendingExpiry);
+    NSString *code = params[@"code"];
+    NSString *effectiveClientId = params[@"client_id"] ?: self.pendingClient;
+    if (!params) {
+        if (completion) completion(NO, authError(LocalizedString(@"invalid_callback")));
+        return;
+    }
+    NSString *nonce = self.pendingNonce;
+    NSString *verifier = self.pendingCodeVerifier;
+    NSString *extractedRedirectUri = self.pendingRedirectUri;
+    NSString *expectedSubject = self.pendingClient ? [self registrations][self.pendingClient][@"sub"] : nil;
+    self.pendingState = self.pendingCodeVerifier = self.lastAuthURL = nil;
     [self stopLoopbackListener];
-
-    NSString *trimmed = [rawInput stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (trimmed.length == 0) {
-        if (completion) {
-            NSError *err = [NSError errorWithDomain:@"SIWC" code:400 userInfo:@{NSLocalizedDescriptionKey: @"Doğrulama yanıtı boş."}];
-            completion(NO, err);
-        }
+    if (params[@"error"] || !code.length || !effectiveClientId.length ||
+        [effectiveClientId isEqual:@"dynamic_agent_client"] ||
+        (self.pendingClient && ![self.pendingClient isEqual:effectiveClientId])) {
+        if (completion) completion(NO, authError(messageFor(params, LocalizedString(@"workspace_error"))));
         return;
     }
-
-    NSDictionary *params = [self parseQueryParametersFromString:trimmed];
-    if (params[@"error"]) {
-        NSString *errMsg = params[@"error_description"] ?: params[@"error"];
-        NSError *err = [NSError errorWithDomain:@"SIWC" code:400 userInfo:@{NSLocalizedDescriptionKey: errMsg}];
-        if (completion) completion(NO, err);
-        return;
-    }
-
-    NSString *code = params[@"code"] ?: trimmed;
-    NSString *returnedClientId = params[@"client_id"];
-    NSString *extractedRedirectUri = self.pendingRedirectUri ?: [NSString stringWithFormat:@"http://127.0.0.1:%ld/auth/callback", (long)kSIWCRedirectPort];
-
-    if ([trimmed hasPrefix:@"http://127.0.0.1"]) {
-        NSRange qRange = [trimmed rangeOfString:@"?"];
-        if (qRange.location != NSNotFound) {
-            extractedRedirectUri = [trimmed substringToIndex:qRange.location];
-        }
-    }
-
-    NSString *effectiveClientId = returnedClientId ?: self.issuedClientId;
-    if (!effectiveClientId || effectiveClientId.length == 0 || [effectiveClientId isEqualToString:@"dynamic_agent_client"]) {
-        NSError *err = [NSError errorWithDomain:@"SIWC" code:400 userInfo:@{NSLocalizedDescriptionKey: @"OpenAI tarafından verilen client_id alınamadı. Lütfen tekrar giriş yapmayı deneyin."}];
-        if (completion) completion(NO, err);
-        return;
-    }
-
-    // 1. Save issued client_id before exchanging one-time code (per SIWC DevKit spec)
-    self.issuedClientId = effectiveClientId;
-    [[NSUserDefaults standardUserDefaults] setObject:effectiveClientId forKey:kSIWCIssuedClientIdKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-
-    // 2. Exchange authorization code for tokens
-    NSString *verifier = self.pendingCodeVerifier ?: @"";
     NSString *formBody = [NSString stringWithFormat:@"grant_type=authorization_code&client_id=%@&code=%@&code_verifier=%@&redirect_uri=%@&resource=%@",
                           [self urlEncode:effectiveClientId],
                           [self urlEncode:code],
@@ -698,60 +660,66 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
                           headers:headers
                              body:[formBody dataUsingEncoding:NSUTF8StringEncoding]
                        completion:^(NSData *data, NSInteger statusCode, NSError *error) {
-        if (error) {
-            if (completion) completion(NO, error);
-            return;
-        }
-
+        if (![nonce isEqual:self.pendingNonce]) return;
         NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if (statusCode != 200 || !json || !json[@"access_token"]) {
-            NSString *errMsg = json[@"error_description"] ?: json[@"error"] ?: [NSString stringWithFormat:@"Token değişimi başarısız (HTTP %ld)", (long)statusCode];
-            NSError *apiErr = [NSError errorWithDomain:@"SIWC" code:statusCode userInfo:@{NSLocalizedDescriptionKey: errMsg}];
-            if (completion) completion(NO, apiErr);
+        if (error || statusCode != 200 || ![json isKindOfClass:NSDictionary.class] || !json[@"id_token"]) {
+            if (completion) completion(NO, error ?: authError(messageFor(json, LocalizedString(@"workspace_error"))));
             return;
         }
-
-        [self storeTokenResponse:json];
-        [[NSNotificationCenter defaultCenter] postNotificationName:kChatGPTAuthStateDidChangeNotification object:nil];
-        if (completion) completion(YES, nil);
+        [self performCurlRequestToURL:@"https://auth.openai.com/.well-known/jwks.json" method:@"GET"
+                              headers:@{} body:nil completion:^(NSData *keys, NSInteger status, NSError *failure) {
+            if (![nonce isEqual:self.pendingNonce]) return;
+            NSDictionary *jwks = keys && status == 200 ? [NSJSONSerialization JSONObjectWithData:keys options:0 error:nil] : nil;
+            NSDictionary *claims = RetroVerify(json[@"id_token"], jwks, effectiveClientId, nonce);
+            if (!claims || (expectedSubject && ![expectedSubject isEqual:claims[@"sub"]])) {
+                if (completion) completion(NO, failure ?: authError(LocalizedString(@"workspace_error")));
+                return;
+            }
+            if (![self saveSession:json client:effectiveClientId identity:claims]) {
+                if (completion) completion(NO, authError(LocalizedString(@"storage_error")));
+                return;
+            }
+            [self cancelLogin];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kChatGPTAuthStateDidChangeNotification object:nil];
+            if (completion) completion(YES, nil);
+        }];
     }];
 }
 
-- (void)storeTokenResponse:(NSDictionary *)json {
-    NSString *accessToken = json[@"access_token"] ?: @"";
-    NSString *refreshToken = json[@"refresh_token"];
-    NSNumber *expiresIn = json[@"expires_in"];
-    NSString *scopeStr = json[@"scope"] ?: @"";
-    NSString *idToken = json[@"id_token"];
+- (void)applySession:(NSDictionary *)session {
+    self.issuedClientId = session[@"client"];
+    self.oauthAccessToken = session[@"access"];
+    self.oauthRefreshToken = session[@"refresh"];
+    self.tokenExpiresAt = [session[@"expiry"] doubleValue];
+    self.isPlanSharingEnabled = [session[@"sharing"] boolValue];
+    NSDictionary *profile = self.issuedClientId ? [self registrations][self.issuedClientId] : nil;
+    self.userEmail = profile[@"email"];
+    self.userName = profile[@"name"];
+}
 
-    self.oauthAccessToken = accessToken;
-    if (refreshToken && refreshToken.length > 0) {
-        self.oauthRefreshToken = refreshToken;
+- (BOOL)saveSession:(NSDictionary *)json client:(NSString *)client identity:(NSDictionary *)claims {
+    if (![json[@"access_token"] isKindOfClass:NSString.class] || ![json[@"access_token"] length]) return NO;
+    NSString *refresh = json[@"refresh_token"] ?: (claims ? @"" : self.oauthRefreshToken);
+    if (![refresh isKindOfClass:NSString.class]) return NO;
+    NSString *scope = json[@"scope"];
+    BOOL sharing = !claims && !scope ? self.isPlanSharingEnabled :
+        [scope isKindOfClass:NSString.class] && [[scope componentsSeparatedByString:@" "] containsObject:@"chatgpt.tokens.use.direct"];
+    NSTimeInterval ttl = [json[@"expires_in"] isKindOfClass:NSNumber.class] ? [json[@"expires_in"] doubleValue] : 3600;
+    NSDictionary *session = @{@"client":client, @"access":json[@"access_token"], @"refresh":refresh,
+                              @"expiry":@(NSDate.date.timeIntervalSince1970 + ttl), @"sharing":@(sharing)};
+    NSMutableDictionary *profiles = [[self registrations] mutableCopy];
+    if (claims && profiles[client] && ![profiles[client][@"sub"] isEqual:claims[@"sub"]]) return NO;
+    if (!RetroWrite([self.hostId stringByAppendingString:@".session"], session)) return NO;
+    if (claims) {
+        profiles[client] = @{@"sub":claims[@"sub"],
+                             @"email":[claims[@"email"] isKindOfClass:NSString.class] ? claims[@"email"] : @"",
+                             @"name":[claims[@"name"] isKindOfClass:NSString.class] ? claims[@"name"] : @""};
+        [[NSUserDefaults standardUserDefaults] setObject:profiles forKey:@"SIWCRegistrations"];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:kOpenAICachedModelsKey];
     }
-
-    NSTimeInterval exp = [[NSDate date] timeIntervalSince1970] + (expiresIn ? [expiresIn doubleValue] : 3600.0);
-    self.tokenExpiresAt = exp;
-
-    if (scopeStr.length > 0) {
-        self.isPlanSharingEnabled = [scopeStr containsString:@"chatgpt.tokens.use.direct"];
-    } else {
-        self.isPlanSharingEnabled = YES;
-    }
-
-    if (idToken) {
-        NSDictionary *claims = [self decodeJWTClaims:idToken];
-        if (claims[@"email"]) self.userEmail = claims[@"email"];
-        if (claims[@"name"]) self.userName = claims[@"name"];
-    }
-
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setObject:self.oauthAccessToken forKey:kSIWCAccessTokenKey];
-    if (self.oauthRefreshToken) [defaults setObject:self.oauthRefreshToken forKey:kSIWCRefreshTokenKey];
-    [defaults setDouble:self.tokenExpiresAt forKey:kSIWCExpiresAtKey];
-    [defaults setBool:self.isPlanSharingEnabled forKey:kSIWCPlanSharingKey];
-    if (self.userEmail) [defaults setObject:self.userEmail forKey:kSIWCUserEmailKey];
-    if (self.userName) [defaults setObject:self.userName forKey:kSIWCUserNameKey];
-    [defaults synchronize];
+    [[NSUserDefaults standardUserDefaults] setObject:client forKey:@"SIWCActiveClient"];
+    [self applySession:session];
+    return YES;
 }
 
 - (void)refreshOAuthTokenIfNeededWithCompletion:(void (^)(BOOL success))completion {
@@ -766,11 +734,17 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         return;
     }
 
-    if (self.oauthRefreshToken.length == 0 || self.issuedClientId.length == 0) {
-        if (completion) completion(YES);
+    if (!self.oauthRefreshToken.length || !self.issuedClientId.length) {
+        completion(NO);
         return;
     }
-
+    if (self.refreshWaiters) {
+        [self.refreshWaiters addObject:[completion copy]];
+        return;
+    }
+    self.refreshWaiters = [NSMutableArray arrayWithObject:[completion copy]];
+    NSString *token = self.oauthRefreshToken;
+    NSString *client = self.issuedClientId;
     NSString *formBody = [NSString stringWithFormat:@"grant_type=refresh_token&client_id=%@&refresh_token=%@&resource=%@",
                           [self urlEncode:self.issuedClientId],
                           [self urlEncode:self.oauthRefreshToken],
@@ -786,15 +760,13 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
                           headers:headers
                              body:[formBody dataUsingEncoding:NSUTF8StringEncoding]
                        completion:^(NSData *data, NSInteger statusCode, NSError *error) {
-        if (statusCode == 200 && data) {
-            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (json && json[@"access_token"]) {
-                [self storeTokenResponse:json];
-                if (completion) completion(YES);
-                return;
-            }
-        }
-        if (completion) completion(NO);
+        NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        BOOL ok = statusCode == 200 && [json isKindOfClass:NSDictionary.class] &&
+                  [client isEqual:self.issuedClientId] && [token isEqual:self.oauthRefreshToken] &&
+                  [self saveSession:json client:client identity:nil];
+        NSArray *waiters = self.refreshWaiters;
+        self.refreshWaiters = nil;
+        for (void (^callback)(BOOL) in waiters) callback(ok);
     }];
 }
 
@@ -802,17 +774,11 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
     NSString *tokenToRevoke = self.oauthRefreshToken.length > 0 ? self.oauthRefreshToken : self.oauthAccessToken;
     NSString *cid = self.issuedClientId;
 
-    self.oauthAccessToken = @"";
-    self.oauthRefreshToken = @"";
-    self.isPlanSharingEnabled = NO;
-    self.tokenExpiresAt = 0;
-
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults removeObjectForKey:kSIWCAccessTokenKey];
-    [defaults removeObjectForKey:kSIWCRefreshTokenKey];
-    [defaults removeObjectForKey:kSIWCExpiresAtKey];
-    [defaults setBool:NO forKey:kSIWCPlanSharingKey];
-    [defaults synchronize];
+    [self cancelLogin];
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"SIWCActiveClient"];
+    [self applySession:nil];
+    RetroWrite([self.hostId stringByAppendingString:@".session"], nil);
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kOpenAICachedModelsKey];
 
     [[NSNotificationCenter defaultCenter] postNotificationName:kChatGPTAuthStateDidChangeNotification object:nil];
 
@@ -880,12 +846,13 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
         curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-        // iOS 8.4 SSL/TLS el sıkışması uyumluluğu
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        NSString *roots = [[NSBundle mainBundle] pathForResource:@"cacert" ofType:@"pem"];
+        curl_easy_setopt(curl, CURLOPT_CAINFO, roots.fileSystemRepresentation ?: "");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
         if ([method isEqualToString:@"POST"]) {
             curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -941,7 +908,12 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         return;
     }
 
+    NSString *requestedClient = self.issuedClientId;
     [self refreshOAuthTokenIfNeededWithCompletion:^(BOOL refreshed) {
+        if (requestedClient && (!refreshed || ![requestedClient isEqual:self.issuedClientId] || !self.isPlanSharingEnabled)) {
+            if (completion) completion(nil, authError(LocalizedString(refreshed ? @"plan_missing" : @"workspace_error")));
+            return;
+        }
         NSString *urlString = @"https://api.openai.com/v1/models";
         NSDictionary *headers = @{
             @"Authorization": [NSString stringWithFormat:@"Bearer %@", [self activeBearerToken]],
@@ -960,17 +932,8 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
             }
 
             if (statusCode != 200) {
-                NSString *errMsg = [NSString stringWithFormat:@"HTTP %ld: Kimlik doğrulamanızı kontrol edin.", (long)statusCode];
-                if (data.length > 0) {
-                    NSDictionary *errJson = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                    if (errJson && errJson[@"error"]) {
-                        if ([errJson[@"error"] isKindOfClass:[NSDictionary class]] && errJson[@"error"][@"message"]) {
-                            errMsg = errJson[@"error"][@"message"];
-                        } else if ([errJson[@"error"] isKindOfClass:[NSString class]]) {
-                            errMsg = errJson[@"error"];
-                        }
-                    }
-                }
+                NSDictionary *body = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+                NSString *errMsg = messageFor(body, [NSString stringWithFormat:@"HTTP %ld", (long)statusCode]);
                 NSError *apiErr = [NSError errorWithDomain:@"OpenAIClient" code:statusCode userInfo:@{NSLocalizedDescriptionKey: errMsg}];
                 if (completion) completion(nil, apiErr);
                 return;
@@ -1000,6 +963,10 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
                 [supported sortUsingSelector:@selector(compare:)];
             }
 
+            if (requestedClient && ![requestedClient isEqual:self.issuedClientId]) {
+                if (completion) completion(nil, authError(LocalizedString(@"workspace_error")));
+                return;
+            }
             if (supported.count > 0) {
                 [[NSUserDefaults standardUserDefaults] setObject:supported forKey:kOpenAICachedModelsKey];
                 [[NSUserDefaults standardUserDefaults] synchronize];
@@ -1025,7 +992,12 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         return;
     }
 
+    NSString *requestedClient = self.issuedClientId;
     [self refreshOAuthTokenIfNeededWithCompletion:^(BOOL refreshed) {
+        if (requestedClient && (!refreshed || ![requestedClient isEqual:self.issuedClientId] || !self.isPlanSharingEnabled)) {
+            if (completion) completion(nil, authError(LocalizedString(refreshed ? @"plan_missing" : @"workspace_error")));
+            return;
+        }
         if ([self isChatGPTAccountLinked]) {
             [self sendMessageViaResponsesAPI:prompt history:historyMessages webSearch:webSearch completion:completion];
         } else {
@@ -1108,7 +1080,11 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
             return;
         }
 
-        if (statusCode == 400 && (payloadDict[@"tools"] || payloadDict[@"reasoning"])) {
+        NSDictionary *failure = statusCode == 400 && data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        id details = [failure isKindOfClass:NSDictionary.class] ? failure[@"error"] : nil;
+        NSString *param = [details isKindOfClass:NSDictionary.class] ? details[@"param"] : nil;
+        if ([param isKindOfClass:NSString.class] && ([param hasPrefix:@"tools"] || [param hasPrefix:@"reasoning"]) &&
+            (payloadDict[@"tools"] || payloadDict[@"reasoning"])) {
             [payloadDict removeObjectForKey:@"tools"];
             if (payloadDict[@"reasoning"]) {
                 // Eğer model none/max gibi uç bir değeri desteklemiyorsa güvenli medium'a veya parametresiz haline düş
@@ -1131,23 +1107,15 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 
 - (void)parseResponsesAPIOutput:(NSData *)data statusCode:(NSInteger)statusCode completion:(OpenAICompletionHandler)completion {
     if (statusCode != 200) {
-        NSString *errMsg = [NSString stringWithFormat:@"HTTP Hatası %ld", (long)statusCode];
-        if (data.length > 0) {
-            NSDictionary *errJson = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            if (errJson && errJson[@"error"]) {
-                if ([errJson[@"error"] isKindOfClass:[NSDictionary class]] && errJson[@"error"][@"message"]) {
-                    errMsg = errJson[@"error"][@"message"];
-                } else if ([errJson[@"error"] isKindOfClass:[NSString class]]) {
-                    errMsg = errJson[@"error"];
-                }
-            }
-        }
+        NSDictionary *body = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSString *errMsg = messageFor(body, [NSString stringWithFormat:@"HTTP %ld", (long)statusCode]);
         NSError *apiErr = [NSError errorWithDomain:@"OpenAIClient" code:statusCode userInfo:@{NSLocalizedDescriptionKey: errMsg}];
         if (completion) completion(nil, apiErr);
         return;
     }
 
     NSString *rawStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    BOOL completed = NO;
     NSMutableString *collectedText = [NSMutableString string];
 
     NSArray *lines = [rawStr componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
@@ -1160,6 +1128,14 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
             NSDictionary *event = [NSJSONSerialization JSONObjectWithData:eventData options:0 error:nil];
             if ([event isKindOfClass:[NSDictionary class]]) {
                 NSString *type = event[@"type"];
+                if ([type isEqual:@"response.failed"] || [type isEqual:@"response.incomplete"] || [type isEqual:@"error"]) {
+                    if (completion) completion(nil, authError(messageFor(event[@"response"] ?: event, LocalizedString(@"incomplete"))));
+                    return;
+                }
+                if ([type isEqual:@"response.completed"]) {
+                    completed = YES;
+                    break;
+                }
                 if ([type isEqualToString:@"response.output_text.delta"] && [event[@"delta"] isKindOfClass:[NSString class]]) {
                     [collectedText appendString:event[@"delta"]];
                 }
@@ -1167,15 +1143,9 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
         }
     }
 
-    if (collectedText.length == 0 && data.length > 0) {
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([json isKindOfClass:[NSDictionary class]] && [json[@"output_text"] isKindOfClass:[NSString class]]) {
-            [collectedText appendString:json[@"output_text"]];
-        }
-    }
-
-    if (collectedText.length == 0) {
-        [collectedText appendString:@"(Boş yanıt döndü)"];
+    if (!completed || !collectedText.length) {
+        if (completion) completion(nil, authError(LocalizedString(@"incomplete")));
+        return;
     }
 
     if (completion) {

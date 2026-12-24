@@ -24,16 +24,7 @@
 }
 
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url sourceApplication:(NSString *)sourceApplication annotation:(id)annotation {
-    if (!url) return NO;
-    NSString *urlString = [url absoluteString];
-    if ([urlString hasPrefix:@"chatgptretro://"] && [urlString containsString:@"code="]) {
-        // Eğer 127.0.0.1 loopback henüz tüketmediyse URL şeması üzerinden yakala
-        if (![[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
-            [[OpenAIClient sharedClient] handleIncomingCallbackURLString:urlString completion:nil];
-        }
-        return YES;
-    }
-    return NO;
+    return [url.absoluteString isEqual:@"chatgptretro://return"];
 }
 
 @end

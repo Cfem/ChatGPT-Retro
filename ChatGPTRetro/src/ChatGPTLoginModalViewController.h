@@ -6,6 +6,8 @@
 
 @interface ChatGPTLoginModalViewController : UIViewController
 
+@property (nonatomic, copy) NSString *clientID;
+@property (nonatomic) BOOL requestConsent;
 @property (nonatomic, weak) id<ChatGPTLoginModalDelegate> delegate;
 
 @end

@@ -116,11 +116,12 @@
     NSString *model = [OpenAIClient sharedClient].selectedModel;
     NSString *authStatus = LocalizedString(@"auth_status_need_login");
     if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
-        authStatus = LocalizedString(@"auth_status_plan");
+        authStatus = [OpenAIClient sharedClient].isPlanSharingEnabled ? LocalizedString(@"auth_status_plan") :
+            [NSString stringWithFormat:@" [%@]", LocalizedString(@"siwc_identity_only")];
     } else if ([OpenAIClient sharedClient].apiKey.length > 10) {
         authStatus = LocalizedString(@"auth_status_ready");
     }
-    self.navigationItem.prompt = [NSString stringWithFormat:@"Model: %@%@ (v1.6.1)", model ?: @"gpt-4o-mini", authStatus];
+    self.navigationItem.prompt = [NSString stringWithFormat:@"Model: %@%@ (v1.6.2)", model ?: @"gpt-4o-mini", authStatus];
 }
 
 - (void)setupNavigationItems {

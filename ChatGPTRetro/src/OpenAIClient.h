@@ -57,8 +57,9 @@ extern NSString *const kChatGPTAuthStateDidChangeNotification;
 - (BOOL)isAuthenticated;
 
 // SIWC Direct Browser / Safari OAuth Methods
-- (void)startSignInWithChatGPTInSafariWithCompletion:(OpenAISignInHandler)completion;
-- (NSString *)prepareOAuthAuthorizationURL;
+- (NSDictionary *)registrations;
+- (void)cancelLogin;
+- (NSString *)prepareLoginForClient:(NSString *)client consent:(BOOL)consent callback:(OpenAISignInHandler)callback;
 - (NSString *)currentAuthorizationURL;
 - (void)handleIncomingCallbackURLString:(NSString *)urlString completion:(OpenAISignInHandler)completion;
 - (void)disconnectChatGPTAccountWithCompletion:(void (^)(void))completion;

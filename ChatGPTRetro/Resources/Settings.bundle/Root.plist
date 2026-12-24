@@ -12,25 +12,7 @@
             <key>Title</key>
             <string>OpenAI API Yapılandırması</string>
             <key>FooterText</key>
-            <string>platform.openai.com/api-keys adresinden edindiğiniz API anahtarını buraya girin.</string>
-        </dict>
-        <dict>
-            <key>Type</key>
-            <string>PSTextFieldSpecifier</string>
-            <key>Title</key>
-            <string>API Anahtarı</string>
-            <key>Key</key>
-            <string>OpenAIClientApiKey</string>
-            <key>DefaultValue</key>
-            <string></string>
-            <key>IsSecure</key>
-            <true/>
-            <key>KeyboardType</key>
-            <string>Alphabet</string>
-            <key>AutocapitalizationType</key>
-            <string>None</string>
-            <key>AutocorrectionType</key>
-            <string>No</string>
+            <string>API anahtarını ChatGPT uygulamasındaki hesap ayarlarından girin.</string>
         </dict>
         <dict>
             <key>Type</key>

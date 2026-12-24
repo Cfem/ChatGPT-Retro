@@ -1,6 +1,6 @@
 # ChatGPT Retro
 
-A lightweight ChatGPT client designed for legacy iOS devices (iOS 8+).
+A lightweight ChatGPT client designed for legacy iOS devices (iOS 8.4+).
 
 > **Developer Note:** This project was developed without prior coding knowledge, built entirely with the assistance of Artificial Intelligence (AI pair-programming). It was primarily built and tested on an iPad tablet; iPhone compatibility is implemented but has not been extensively tested.
 
@@ -11,8 +11,8 @@ Human Sentence: Using AI to use AI, what the world has become.
 ## Features
 
 - **Up-to-Date Model Support** (with live model fetching)
-- **iOS 8+ Compatibility** (including 32-bit armv7 architecture)
-- **Lightweight Native UI** (~1.1 MB app size, built with pure UIKit and Objective-C)
+- **iOS 8.4+ Compatibility** (including 32-bit armv7 architecture)
+- **Lightweight Native UI** (built with pure UIKit and Objective-C)
 - **Custom System Instructions & Memory**
 - **Reasoning Effort & Model Parameter Controls** (Temperature, Web Search, Code Interpreter)
 - **Token & Cost Optimizations** (Prompt Caching, Assistant Response Truncation, History Turn Limiting)
@@ -43,9 +43,12 @@ Direct and stable connection using your personal OpenAI API key.
 Legacy Mobile Safari on iOS 8 does not support modern web standards, modern TLS handshakes, or Cloudflare verification challenges, making it impossible to directly load OpenAI's modern login page on the device itself.
 
 **How it works:**
-1. Selecting **Continue with ChatGPT** initializes a local loopback socket (Port 8787) on the device and generates a PKCE-compliant OAuth authorization QR code.
-2. Scan the QR code using a secondary modern smartphone (iPhone or Android) with a contemporary camera and browser.
-3. Complete the authentication on the smartphone. The resulting redirect callback URL is then transmitted back to the legacy device (or pasted manually) to establish the session.
+1. Open the account settings and select **Continue with ChatGPT**. Choose a saved registration or **New Account or Workspace** to register a different workspace. Registrations with the same email are distinguished by their client ID suffix.
+2. Scan the QR code on a trusted modern phone and complete the OpenAI consent screen. Plan usage requires a separate permission.
+3. A connection error at `http://127.0.0.1:<port>/auth/callback` on the phone is expected. The phone cannot reach the iPad’s loopback listener. Transfer the **entire** address privately to the iPad and paste it in the same login sheet within ten minutes. Never share that URL or post it in an issue.
+4. If only identity was granted, choose **Enable Plan Usage** in account settings. Disconnect before using a separate API key.
+
+Version 1.6.2 requires fresh ChatGPT sign-in after upgrading. Existing API keys migrate to Keychain. Enter new keys inside the app. The bundled Mozilla CA file comes from [curl CA Extract](https://curl.se/docs/caextract.html). Refresh it and verify its published SHA-256 when preparing releases.
 
 ---
 

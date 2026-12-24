@@ -45,7 +45,7 @@
     [super viewWillDisappear:animated];
     [self.view endEditing:YES];
     NSString *key = self.apiKeyField.text ?: @"";
-    [[OpenAIClient sharedClient] saveApiKey:key];
+    if (![key isEqual:[OpenAIClient sharedClient].apiKey]) [[OpenAIClient sharedClient] saveApiKey:key];
     if ([self.delegate respondsToSelector:@selector(accountLoginStateDidChange)]) {
         [self.delegate accountLoginStateDidChange];
     }
@@ -68,10 +68,8 @@
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
-            return 4; // Bağlandı, Durum, Kullanımı Yönet, Bağlantıyı Kes
-        }
-        return 2; // ChatGPT ile Devam Et (QR), Linki Manuel Yapıştır
+        OpenAIClient *client = [OpenAIClient sharedClient];
+        return client.isChatGPTAccountLinked ? (client.isPlanSharingEnabled ? 5 : 6) : 1;
     }
     return 1; // API Key
 }
@@ -105,7 +103,12 @@
     CGFloat w = cell.contentView.bounds.size.width > 0 ? cell.contentView.bounds.size.width : tableView.bounds.size.width;
 
     if (indexPath.section == 0) {
-        if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
+        if (indexPath.row >= 4) {
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.textLabel.text = LocalizedString(indexPath.row == 4 ? @"switch_account" : @"enable_plan");
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
             if (indexPath.row == 0) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 NSString *email = [OpenAIClient sharedClient].userEmail;
@@ -127,16 +130,10 @@
                 cell.textLabel.textColor = [UIColor redColor];
             }
         } else {
-            if (indexPath.row == 0) {
-                cell.textLabel.text = LocalizedString(@"siwc_login_btn");
-                cell.textLabel.textColor = openAIGreen;
-                cell.textLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:16.0];
-                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            } else {
-                cell.textLabel.text = LocalizedString(@"siwc_manual_btn");
-                cell.textLabel.textColor = [UIColor darkGrayColor];
-                cell.textLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:14.0];
-            }
+            cell.textLabel.text = LocalizedString(@"siwc_login_btn");
+            cell.textLabel.textColor = openAIGreen;
+            cell.textLabel.font = [UIFont systemFontOfSize:16];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
     } else {
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -154,26 +151,44 @@
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     if (indexPath.section == 0) {
-        if ([[OpenAIClient sharedClient] isChatGPTAccountLinked]) {
-            if (indexPath.row == 2) {
-                NSURL *u = [NSURL URLWithString:@"https://chatgpt.com/settings/usage"];
-                if (u) [[UIApplication sharedApplication] openURL:u];
-            } else if (indexPath.row == 3) {
-                [self disconnectAccountAction];
+        OpenAIClient *client = [OpenAIClient sharedClient];
+        if (indexPath.row == 2) {
+            [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://chatgpt.com/settings/usage"]];
+        } else if (indexPath.row == 3) {
+            [self disconnectAccountAction];
+        } else if (indexPath.row == 5) {
+            [self login:client.issuedClientId consent:YES];
+        } else if (indexPath.row == 4 || !client.isChatGPTAccountLinked) {
+            NSDictionary *profiles = client.registrations;
+            if (!profiles.count) {
+                [self login:nil consent:NO];
+                return;
             }
-        } else {
-            if (indexPath.row == 0) {
-                [self signInWithChatGPTAction];
-            } else if (indexPath.row == 1) {
-                [self pasteManualCallbackAction];
+            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LocalizedString(@"switch_account")
+                message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+            for (NSString *cid in [profiles.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                NSString *suffix = [cid substringFromIndex:cid.length > 6 ? cid.length-6 : 0];
+                NSString *title = [NSString stringWithFormat:@"%@ · %@", profiles[cid][@"email"], suffix];
+                [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                    [self login:cid consent:NO];
+                }]];
             }
+            [sheet addAction:[UIAlertAction actionWithTitle:LocalizedString(@"new_workspace") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [self login:nil consent:NO];
+            }]];
+            [sheet addAction:[UIAlertAction actionWithTitle:LocalizedString(@"close_button") style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
         }
     }
 }
 
-- (void)signInWithChatGPTAction {
+- (void)login:(NSString *)client consent:(BOOL)consent {
     [self.view endEditing:YES];
     ChatGPTLoginModalViewController *modal = [[ChatGPTLoginModalViewController alloc] init];
+    modal.clientID = client;
+    modal.requestConsent = consent;
     modal.delegate = self;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:modal];
     nav.modalPresentationStyle = UIModalPresentationFormSheet;
@@ -185,28 +200,6 @@
     if ([self.delegate respondsToSelector:@selector(accountLoginStateDidChange)]) {
         [self.delegate accountLoginStateDidChange];
     }
-}
-
-- (void)pasteManualCallbackAction {
-    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:LocalizedString(@"siwc_manual_btn")
-                                                                    message:@"Tarayıcıdaki tam adresi yapıştırın:"
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [prompt addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"http://127.0.0.1:8787/auth/callback?code=...";
-    }];
-    [prompt addAction:[UIAlertAction actionWithTitle:LocalizedString(@"cancel_button") style:UIAlertActionStyleCancel handler:nil]];
-    [prompt addAction:[UIAlertAction actionWithTitle:LocalizedString(@"ok_button") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *text = prompt.textFields.firstObject.text ?: @"";
-        if (text.length > 0) {
-            [[OpenAIClient sharedClient] handleIncomingCallbackURLString:text completion:^(BOOL success, NSError *error) {
-                [self.tableView reloadData];
-                if ([self.delegate respondsToSelector:@selector(accountLoginStateDidChange)]) {
-                    [self.delegate accountLoginStateDidChange];
-                }
-            }];
-        }
-    }]];
-    [self presentViewController:prompt animated:YES completion:nil];
 }
 
 - (void)disconnectAccountAction {

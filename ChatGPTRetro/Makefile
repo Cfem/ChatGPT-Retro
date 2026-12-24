@@ -22,13 +22,14 @@ ipa:: all
 	@mkdir -p build/Payload/ChatGPTRetro.app
 	@cp -R $(THEOS_OBJ_DIR)/ChatGPTRetro.app/* build/Payload/ChatGPTRetro.app/
 	@cp Resources/Info.plist build/Payload/ChatGPTRetro.app/Info.plist
+	@cp Resources/cacert.pem build/Payload/ChatGPTRetro.app/
 	@cp Resources/*.png build/Payload/ChatGPTRetro.app/ 2>/dev/null || true
 	@cp -R Resources/Settings.bundle build/Payload/ChatGPTRetro.app/ 2>/dev/null || true
 	@cp Resources/iTunesMetadata.plist build/iTunesMetadata.plist
 	@plutil -convert binary1 build/Payload/ChatGPTRetro.app/Info.plist
 	@chmod 755 build/Payload/ChatGPTRetro.app/ChatGPTRetro
 	@chmod 755 build/Payload/ChatGPTRetro.app
-	@codesign -s - --force --deep --preserve-metadata=identifier,flags build/Payload/ChatGPTRetro.app 2>/dev/null || true
+	@codesign -s - --force --entitlements Resources/entitlements.plist build/Payload/ChatGPTRetro.app
 	@cd build && zip -r -9 ../ChatGPTRetro.ipa Payload iTunesMetadata.plist > /dev/null
 	@rm -rf build
 	@echo "==> Successfully created ChatGPTRetro.ipa!"
