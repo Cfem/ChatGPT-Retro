@@ -121,7 +121,7 @@
     } else if ([OpenAIClient sharedClient].apiKey.length > 10) {
         authStatus = LocalizedString(@"auth_status_ready");
     }
-    self.navigationItem.prompt = [NSString stringWithFormat:@"Model: %@%@ (v1.6.2)", model ?: @"gpt-4o-mini", authStatus];
+    self.navigationItem.prompt = [NSString stringWithFormat:@"Model: %@%@ (v1.6.3)", model ?: @"gpt-4o-mini", authStatus];
 }
 
 - (void)setupNavigationItems {

@@ -13,6 +13,10 @@
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 
 @property (nonatomic, copy) NSString *authURLString;
+@property (nonatomic, strong) UILabel *firstStep;
+@property (nonatomic, strong) UIButton *linkButton;
+@property (nonatomic, strong) UILabel *instructions;
+@property (nonatomic) BOOL showingWiFi;
 
 @end
 
@@ -34,6 +38,8 @@
             [weakSelf finish:success error:error];
         }];
     [self setupUI];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Wi-Fi" style:UIBarButtonItemStylePlain
+        target:self action:@selector(toggleWiFi)];
     if (!_authURLString) dispatch_async(dispatch_get_main_queue(), ^{
         [self finish:NO error:nil];
     });
@@ -58,6 +64,7 @@
     UILabel *descLabel = [[UILabel alloc] initWithFrame:CGRectMake(pad, 15, contentW, 48)];
     descLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     descLabel.numberOfLines = 0;
+    self.firstStep = descLabel;
     descLabel.text = LocalizedString(@"qr_step1_desc");
     descLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.0];
     descLabel.textColor = [UIColor darkGrayColor];
@@ -78,6 +85,7 @@
 
     // 3. Giriş Linkini Kopyala Butonu
     UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.linkButton = copyBtn;
     copyBtn.frame = CGRectMake(pad, CGRectGetMaxY(_qrImageView.frame) + 10, contentW, 30);
     copyBtn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [copyBtn setTitle:LocalizedString(@"qr_copy_link") forState:UIControlStateNormal];
@@ -90,6 +98,7 @@
     UILabel *step2Label = [[UILabel alloc] initWithFrame:CGRectMake(pad, CGRectGetMaxY(copyBtn.frame) + 14, contentW, 78)];
     step2Label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     step2Label.numberOfLines = 0;
+    self.instructions = step2Label;
     step2Label.text = LocalizedString(@"qr_step2_desc");
     step2Label.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.0];
     step2Label.textColor = [UIColor darkGrayColor];
@@ -143,6 +152,25 @@
     [_scrollView addSubview:_spinner];
 
     _scrollView.contentSize = CGSizeMake(w, CGRectGetMaxY(_spinner.frame) + 30);
+}
+
+- (void)toggleWiFi {
+    NSString *url = self.showingWiFi ? self.authURLString : [[OpenAIClient sharedClient] startWiFiReturn];
+    if (!url.length) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Wi-Fi" message:LocalizedString(@"wifi_missing")
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    self.showingWiFi = !self.showingWiFi;
+    self.firstStep.text = LocalizedString(self.showingWiFi ? @"wifi_scan" : @"qr_step1_desc");
+    self.linkButton.hidden = self.showingWiFi;
+    self.openSafariDirectButton.hidden = self.showingWiFi;
+    self.navigationItem.rightBarButtonItem.title = self.showingWiFi ? LocalizedString(@"auth_prompt_login") : @"Wi-Fi";
+    self.qrImageView.image = [self generateQRCodeImageFromString:url size:self.qrImageView.bounds.size.width];
+    self.instructions.text = self.showingWiFi ? LocalizedString(@"wifi_help") : LocalizedString(@"qr_step2_desc");
+    [self.scrollView setContentOffset:CGPointMake(0, -self.scrollView.contentInset.top) animated:YES];
 }
 
 - (void)copyLinkAction {

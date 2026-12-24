@@ -70,6 +70,11 @@ static NSData *integer(NSData *bytes) {
 }
 
 NSDictionary *RetroVerify(NSString *token, NSDictionary *jwks, NSString *client, NSString *nonce) {
+    return RetroVerifyAt(token, jwks, client, nonce, NSDate.date.timeIntervalSince1970);
+}
+
+NSDictionary *RetroVerifyAt(NSString *token, NSDictionary *jwks, NSString *client, NSString *nonce, NSTimeInterval now) {
+    if (now <= 0) return nil;
     if (![token isKindOfClass:NSString.class] || ![jwks isKindOfClass:NSDictionary.class] ||
         ![jwks[@"keys"] isKindOfClass:NSArray.class] || !client.length || !nonce.length) return nil;
     NSArray *parts = [token componentsSeparatedByString:@"."];
@@ -101,7 +106,7 @@ NSDictionary *RetroVerify(NSString *token, NSDictionary *jwks, NSString *client,
                         ([aud count] == 1 || [c[@"azp"] isEqual:client]));
         if (!audience || (c[@"azp"] && ![c[@"azp"] isEqual:client]) ||
             ![c[@"iss"] isEqual:@"https://auth.openai.com"] || ![c[@"nonce"] isEqual:nonce] ||
-            ![c[@"exp"] isKindOfClass:NSNumber.class] || [c[@"exp"] doubleValue] <= NSDate.date.timeIntervalSince1970 ||
+            ![c[@"exp"] isKindOfClass:NSNumber.class] || [c[@"exp"] doubleValue] <= now ||
             ![c[@"sub"] isKindOfClass:NSString.class] || ![c[@"sub"] length]) return nil;
         return c;
     }

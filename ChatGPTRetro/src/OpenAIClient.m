@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import "OpenAIClient.h"
 #import "RetroAuth.h"
+#import "WiFiReturn.h"
 #import "ChatMessage.h"
 #import "LocalizationManager.h"
 #include <curl/curl.h>
@@ -78,6 +79,8 @@ static size_t CurlWriteCallback(void *contents, size_t size, size_t nmemb, void 
 @property (nonatomic, copy) OpenAISignInHandler pendingSignInCompletion;
 
 // Background Task & Loopback Socket
+@property (nonatomic, strong) WiFiReturn *wifi;
+@property (nonatomic, copy) NSString *wifiURL;
 @property (atomic, assign) int listenSocketFD;
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
 @end
@@ -502,7 +505,28 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
     return self.lastAuthURL ?: @"";
 }
 
+- (NSString *)startWiFiReturn {
+    if (!self.pendingState.length || self.pendingExpiry.timeIntervalSinceNow <= 0) return nil;
+    if (self.wifiURL) return self.wifiURL;
+    self.wifi = [WiFiReturn new];
+    NSString *attempt = self.pendingState;
+    __weak typeof(self) weakSelf = self;
+    uint16_t port = [NSURL URLWithString:self.pendingRedirectUri].port.unsignedShortValue;
+    self.wifiURL = [self.wifi listenOnPort:port callback:^BOOL(NSString *url) {
+        OpenAIClient *client = weakSelf;
+        if (![attempt isEqual:client.pendingState] || !client.wifi) return NO;
+        NSDictionary *params = RetroCallback(url,client.pendingRedirectUri,attempt,client.pendingExpiry);
+        if (![params[@"code"] length] && !params[@"error"]) return NO;
+        [client handleIncomingCallbackURLString:url completion:client.pendingSignInCompletion];
+        return YES;
+    }];
+    return self.wifiURL;
+}
+
 - (void)stopLoopbackListener {
+    [self.wifi stop];
+    self.wifi = nil;
+    self.wifiURL = nil;
     if (self.listenSocketFD >= 0) {
         shutdown(self.listenSocketFD, SHUT_RDWR);
         close(self.listenSocketFD);
@@ -640,7 +664,7 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
     if (params[@"error"] || !code.length || !effectiveClientId.length ||
         [effectiveClientId isEqual:@"dynamic_agent_client"] ||
         (self.pendingClient && ![self.pendingClient isEqual:effectiveClientId])) {
-        if (completion) completion(NO, authError(messageFor(params, LocalizedString(@"workspace_error"))));
+        if (completion) completion(NO, authError(messageFor(params, LocalizedString(@"callback_error"))));
         return;
     }
     NSString *formBody = [NSString stringWithFormat:@"grant_type=authorization_code&client_id=%@&code=%@&code_verifier=%@&redirect_uri=%@&resource=%@",
@@ -655,24 +679,27 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
         @"Accept": @"application/json"
     };
 
-    [self performCurlRequestToURL:kSIWCTokenEndpoint
+    [self curlURL:kSIWCTokenEndpoint
                            method:@"POST"
                           headers:headers
                              body:[formBody dataUsingEncoding:NSUTF8StringEncoding]
-                       completion:^(NSData *data, NSInteger statusCode, NSError *error) {
+                       completion:^(NSData *data, NSInteger statusCode, NSError *error, NSTimeInterval serverTime) {
         if (![nonce isEqual:self.pendingNonce]) return;
         NSDictionary *json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
         if (error || statusCode != 200 || ![json isKindOfClass:NSDictionary.class] || !json[@"id_token"]) {
-            if (completion) completion(NO, error ?: authError(messageFor(json, LocalizedString(@"workspace_error"))));
+            if (completion) completion(NO, error ?: authError(messageFor(json, [NSString stringWithFormat:@"%@ (HTTP %ld)", LocalizedString(@"exchange_error"), (long)statusCode])));
             return;
         }
+        NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
         [self performCurlRequestToURL:@"https://auth.openai.com/.well-known/jwks.json" method:@"GET"
                               headers:@{} body:nil completion:^(NSData *keys, NSInteger status, NSError *failure) {
             if (![nonce isEqual:self.pendingNonce]) return;
             NSDictionary *jwks = keys && status == 200 ? [NSJSONSerialization JSONObjectWithData:keys options:0 error:nil] : nil;
-            NSDictionary *claims = RetroVerify(json[@"id_token"], jwks, effectiveClientId, nonce);
+            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+            if (serverTime > 0) now = serverTime + NSProcessInfo.processInfo.systemUptime - start;
+            NSDictionary *claims = RetroVerifyAt(json[@"id_token"], jwks, effectiveClientId, nonce, now);
             if (!claims || (expectedSubject && ![expectedSubject isEqual:claims[@"sub"]])) {
-                if (completion) completion(NO, failure ?: authError(LocalizedString(@"workspace_error")));
+                if (completion) completion(NO, failure ?: authError(LocalizedString(!jwks ? @"jwks_error" : !claims ? @"identity_error" : @"workspace_error")));
                 return;
             }
             if (![self saveSession:json client:effectiveClientId identity:claims]) {
@@ -811,19 +838,38 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
 
 #pragma mark - cURL Request Engine
 
+// libcurl delivers each header separately. Use only the verified token response's Date.
+static size_t tokenDate(char *ptr, size_t size, size_t count, void *context) {
+    size_t length = size * count;
+    if (length > 6 && length < 128 && !strncasecmp(ptr, "Date:", 5)) {
+        char date[128] = {0};
+        memcpy(date, ptr + 5, length - 5);
+        *(time_t *)context = curl_getdate(date, NULL);
+    }
+    return length;
+}
+
+
 - (void)performCurlRequestToURL:(NSString *)urlString 
                          method:(NSString *)method 
                         headers:(NSDictionary *)headers 
                            body:(NSData *)bodyData 
                      completion:(void (^)(NSData *data, NSInteger statusCode, NSError *error))completion {
 
+    [self curlURL:urlString method:method headers:headers body:bodyData completion:^(NSData *data, NSInteger status, NSError *error, NSTimeInterval now) {
+        if (completion) completion(data, status, error);
+    }];
+}
+
+- (void)curlURL:(NSString *)urlString method:(NSString *)method headers:(NSDictionary *)headers body:(NSData *)bodyData
+     completion:(void (^)(NSData *, NSInteger, NSError *, NSTimeInterval))completion {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         CURL *curl = curl_easy_init();
         if (!curl) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completion) {
                     NSError *err = [NSError errorWithDomain:@"OpenAIClient" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"cURL başlatılamadı."}];
-                    completion(nil, 0, err);
+                    completion(nil, 0, err, 0);
                 }
             });
             return;
@@ -864,6 +910,11 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
             curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
         }
 
+        time_t received = 0;
+        if ([urlString isEqual:kSIWCTokenEndpoint]) {
+            curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, tokenDate);
+            curl_easy_setopt(curl, CURLOPT_HEADERDATA, &received);
+        }
         CURLcode res = curl_easy_perform(curl);
         long httpCode = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
@@ -889,7 +940,7 @@ static NSString *messageFor(NSDictionary *json, NSString *fallback) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
-                completion(responseData, httpCode, reqError);
+                completion(responseData, httpCode, reqError, received);
             }
         });
     });

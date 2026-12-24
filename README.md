@@ -48,6 +48,12 @@ Legacy Mobile Safari on iOS 8 does not support modern web standards, modern TLS 
 3. A connection error at `http://127.0.0.1:<port>/auth/callback` on the phone is expected. The phone cannot reach the iPad’s loopback listener. Transfer the **entire** address privately to the iPad and paste it in the same login sheet within ten minutes. Never share that URL or post it in an issue.
 4. If only identity was granted, choose **Enable Plan Usage** in account settings. Disconnect before using a separate API key.
 
+#### Local Wi-Fi transfer (1.6.3)
+
+On a trusted private Wi-Fi network, copy the full loopback URL on the phone after sign-in. Tap **Wi-Fi** in the iPad sign-in sheet, scan the second QR code and paste the URL into the local page. Pasting submits it automatically. Check the result on the iPad. Keep the sheet open. The receiver uses HTTP on the local subnet. Use manual transfer on shared or untrusted networks. The receiver stops on callback, cancellation or timeout.
+
+For automatic return on a device with Python 3, run `python3 ChatGPTRetro/tools/wifi_login.py` on the device where you will sign in **before** opening the OpenAI link. Supply the Wi-Fi QR address and the original sign-in QR address from the same attempt. Copy the QR contents without navigating to them. The helper opens the browser, accepts only that attempt's local redirect and posts it to the paired iPad. The iPad alone exchanges the code. A standalone phone browser cannot read the failed localhost navigation from another page.
+
 Version 1.6.2 requires fresh ChatGPT sign-in after upgrading. Existing API keys migrate to Keychain. Enter new keys inside the app. The bundled Mozilla CA file comes from [curl CA Extract](https://curl.se/docs/caextract.html). Refresh it and verify its published SHA-256 when preparing releases.
 
 ---

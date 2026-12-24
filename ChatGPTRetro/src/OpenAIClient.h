@@ -59,6 +59,7 @@ extern NSString *const kChatGPTAuthStateDidChangeNotification;
 // SIWC Direct Browser / Safari OAuth Methods
 - (NSDictionary *)registrations;
 - (void)cancelLogin;
+- (NSString *)startWiFiReturn;
 - (NSString *)prepareLoginForClient:(NSString *)client consent:(BOOL)consent callback:(OpenAISignInHandler)callback;
 - (NSString *)currentAuthorizationURL;
 - (void)handleIncomingCallbackURLString:(NSString *)urlString completion:(OpenAISignInHandler)completion;

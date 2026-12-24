@@ -19,6 +19,8 @@ int main(int argc, char **argv) {
         NSDictionary *test = [NSJSONSerialization JSONObjectWithData:fixture options:0 error:nil];
         NSDictionary *keys = test[@"jwks"];
         assert(RetroVerify(test[@"valid"], keys, @"abc", @"attempt"));
+        assert(!RetroVerifyAt(test[@"valid"], keys, @"abc", @"attempt", NSDate.date.timeIntervalSince1970 + 3600));
+        assert(RetroVerifyAt(test[@"valid"], keys, @"abc", @"attempt", NSDate.date.timeIntervalSince1970));
         assert(!RetroVerify(test[@"valid"], keys, @"wrong", @"attempt"));
         assert(!RetroVerify(test[@"valid"], keys, @"abc", @"other"));
         for (NSString *bad in test[@"invalid"]) assert(!RetroVerify(bad, keys, @"abc", @"attempt"));
